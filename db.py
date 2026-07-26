@@ -89,6 +89,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 snapshot_id INTEGER NOT NULL,
                 request_id TEXT NOT NULL,
+                row_no TEXT,
                 shop_id TEXT,
                 shop_name TEXT,
                 is_verified INTEGER,
@@ -105,15 +106,20 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_records_status ON records(status);
             """
         )
-        # migrate older DBs that lack business_type
+        # migrate older DBs
         cols = {
             r["name"]
             for r in conn.execute("PRAGMA table_info(records)").fetchall()
         }
         if "business_type" not in cols:
             conn.execute("ALTER TABLE records ADD COLUMN business_type TEXT")
+        if "row_no" not in cols:
+            conn.execute("ALTER TABLE records ADD COLUMN row_no TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_biz ON records(business_type)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_row_no ON records(row_no)"
         )
 
 
@@ -162,14 +168,15 @@ def save_snapshot(
         conn.executemany(
             """
             INSERT INTO records (
-                snapshot_id, request_id, shop_id, shop_name, is_verified,
+                snapshot_id, request_id, row_no, shop_id, shop_name, is_verified,
                 status, business_type, detail, created_at, deadline_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     snapshot_id,
                     r.get("request_id") or "",
+                    r.get("row_no") or "",
                     r.get("shop_id"),
                     r.get("shop_name"),
                     1 if r.get("is_verified") else 0,
@@ -231,7 +238,7 @@ def get_records(
         if business_type and business_type not in ("All", "ทั้งหมด", ""):
             rows = conn.execute(
                 """
-                SELECT request_id, shop_id, shop_name, is_verified, status,
+                SELECT request_id, row_no, shop_id, shop_name, is_verified, status,
                        business_type, detail, created_at, deadline_at
                 FROM records
                 WHERE snapshot_id = ? AND business_type = ?
@@ -241,7 +248,7 @@ def get_records(
         else:
             rows = conn.execute(
                 """
-                SELECT request_id, shop_id, shop_name, is_verified, status,
+                SELECT request_id, row_no, shop_id, shop_name, is_verified, status,
                        business_type, detail, created_at, deadline_at
                 FROM records WHERE snapshot_id = ?
                 """,

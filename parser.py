@@ -172,6 +172,7 @@ def parse_csv(
     c_verified = col("isVerified", "is_verified", "verified")
     c_status = col("status")
     c_biz = col("businessType", "business_type", "business type", "bizType", "type")
+    c_no = col("No", "NO", "no", "row_no", "rowNo", "เลขที่")
     c_detail = col("detail")
     c_created = col("createdAt", "created_at")
     c_deadline = col("deadlineAt", "deadline_at")
@@ -181,6 +182,15 @@ def parse_csv(
 
     if not c_status:
         raise ValueError("CSV ต้องมีคอลัมน์ status")
+
+    def _clean_no(val: object) -> str:
+        s = str(val if val is not None else "").strip()
+        if not s or s.lower() in ("nan", "none"):
+            return ""
+        # Excel / pandas may give "10985.0"
+        if s.endswith(".0") and s[:-2].replace("-", "").isdigit():
+            s = s[:-2]
+        return s
 
     rows: list[dict[str, Any]] = []
     for _, r in df.iterrows():
@@ -192,10 +202,12 @@ def parse_csv(
 
         verified_raw = str(r[c_verified]).strip().lower() if c_verified else ""
         is_verified = verified_raw in ("true", "1", "yes", "y")
+        row_no = _clean_no(r[c_no]) if c_no else ""
 
         rows.append(
             {
                 "request_id": request_id,
+                "row_no": row_no,
                 "shop_id": str(r[c_shop_id]).strip() if c_shop_id else None,
                 "shop_name": str(r[c_shop_name]).strip() if c_shop_name else None,
                 "is_verified": is_verified,

@@ -112,36 +112,54 @@ def pick_latest_record(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     return max(records, key=_record_time_key)
 
 
+def normalize_no(value: object) -> str:
+    """Normalize team/system No so 10985 / '10985' / '10985.0' match."""
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+        s = s[:-2]
+    # strip leading zeros only if pure digits and longer? keep as-is for safety
+    return s
+
+
 def build_system_candidate_index(
     records: list[dict[str, Any]],
-) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
     """
     Index ALL system rows (including old ones) for lookup.
     Latest is chosen at resolve time via max(created_at).
+
+    Returns (by_shop_id, by_name, by_no).
+    Primary key for manual compare = No (row_no).
     """
     by_shop_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_no: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in records:
         shop_id = (r.get("shop_id") or "").strip()
         name_key = normalize_shop_name(r.get("shop_name"))
+        no_key = normalize_no(r.get("row_no") or r.get("No") or r.get("no"))
         if shop_id:
             by_shop_id[shop_id].append(r)
         if name_key:
             by_name[name_key].append(r)
-    return by_shop_id, by_name
+        if no_key:
+            by_no[no_key].append(r)
+    return by_shop_id, by_name, by_no
 
 
 def build_system_latest_maps(
     records: list[dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """
-    Build maps of the newest system request only (max created_at).
-
-    ตัวอย่าง NIKOYO:
-      Approved 2026-07-14 + Requested 2026-07-17
-      → เก็บแค่ Requested 2026-07-17
-    """
-    by_id_list, by_name_list = build_system_candidate_index(records)
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Newest system request maps by shop_id / name / No (max created_at)."""
+    by_id_list, by_name_list, by_no_list = build_system_candidate_index(records)
     by_shop_id = {
         k: pick_latest_record(v)  # type: ignore[misc]
         for k, v in by_id_list.items()
@@ -152,7 +170,12 @@ def build_system_latest_maps(
         for k, v in by_name_list.items()
         if pick_latest_record(v)
     }
-    return by_shop_id, by_name
+    by_no = {
+        k: pick_latest_record(v)  # type: ignore[misc]
+        for k, v in by_no_list.items()
+        if pick_latest_record(v)
+    }
+    return by_shop_id, by_name, by_no
 
 
 def format_older_skipped(candidates: list[dict[str, Any]], latest: dict[str, Any]) -> str:
@@ -179,17 +202,23 @@ def format_older_skipped(candidates: list[dict[str, Any]], latest: dict[str, Any
 def resolve_latest_system(
     shop_name: str | None,
     shop_id: str | None,
+    row_no: str | None,
     by_shop_id_all: dict[str, list[dict[str, Any]]],
     by_name_all: dict[str, list[dict[str, Any]]],
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    by_no_all: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
     """
-    Resolve the newest system row for a shop by created_at.
+    Resolve the newest system row for a shop.
 
-    Collects every candidate under shop_id OR shop name, then picks max(created_at).
-    Returns (latest_record, all_candidates).
+    Primary key = No (row_no) — ชื่อร้านเปลี่ยนยังจับคู่ได้
+    Fallback = shop_id, then shop name (ถ้าไม่มี No)
+    Among candidates → max(created_at).
+
+    Returns (latest_record, all_candidates, match_method).
     """
     candidates: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    match_method = ""
 
     def _add(rows: list[dict[str, Any]]) -> None:
         for r in rows:
@@ -199,24 +228,42 @@ def resolve_latest_system(
             seen_ids.add(rid)
             candidates.append(r)
 
-    sid = (shop_id or "").strip()
-    if sid and sid in by_shop_id_all:
-        _add(by_shop_id_all[sid])
-    nk = normalize_shop_name(shop_name)
-    if nk and nk in by_name_all:
-        _add(by_name_all[nk])
+    no_key = normalize_no(row_no)
+    if no_key and no_key in by_no_all:
+        _add(by_no_all[no_key])
+        match_method = "No"
+    else:
+        sid = (shop_id or "").strip()
+        if sid and sid in by_shop_id_all:
+            _add(by_shop_id_all[sid])
+            match_method = "shop_id"
+        nk = normalize_shop_name(shop_name)
+        if nk and nk in by_name_all:
+            _add(by_name_all[nk])
+            if not match_method:
+                match_method = "shop_name"
+            elif match_method == "shop_id":
+                match_method = "shop_id+name"
 
     latest = pick_latest_record(candidates)
-    return latest, candidates
+    if not latest:
+        match_method = ""
+    return latest, candidates, match_method
 
 
 def build_team_index(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Index team rows by No (primary). Rows without No fall back to name key."""
     idx: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
-        k = normalize_shop_name(r.get("shop_name"))
-        if not k:
-            continue
-        idx.setdefault(k, []).append(r)
+        no_key = normalize_no(r.get("no") or r.get("No"))
+        if no_key:
+            key = f"no:{no_key}"
+        else:
+            name_key = normalize_shop_name(r.get("shop_name"))
+            if not name_key:
+                continue
+            key = f"name:{name_key}"
+        idx.setdefault(key, []).append(r)
     return idx
 
 
@@ -286,9 +333,12 @@ def _build_match_row(
     not_in_team = sorted(sys_docs - team_docs) if sys_docs and not team_docs else []
     cands = candidates or [rec]
     older = format_older_skipped(cands, rec)
+    team_no = normalize_no(team.get("no") or team.get("No"))
+    sys_no = normalize_no(rec.get("row_no") or rec.get("No"))
     return {
-        "No": team.get("no") or rec.get("row_no") or "",
+        "No": team_no or sys_no or "",
         "shop_name": team.get("shop_name") or rec.get("shop_name"),
+        "system_shop_name": rec.get("shop_name") or "",
         "shop_id": rec.get("shop_id"),
         "request_id": rec.get("request_id"),
         "business_type": rec.get("business_type") or team.get("business_type"),
@@ -297,6 +347,7 @@ def _build_match_row(
         "system_created_at": rec.get("created_at") or "",
         "system_request_count": len(cands),
         "system_older_skipped": older,
+        "match_by": "",  # filled by caller
         "alignment": align,
         "reason": mismatch_reason(team.get("status") or "", rec.get("status") or ""),
         "team_docs_raw": team.get("docs_requested") or "",
@@ -321,8 +372,8 @@ def reconcile(
     """
     Compare team sheet vs system snapshot for detail tables.
 
-    สำคัญ: ต่อ 1 ร้าน ใช้เฉพาะแถวระบบที่ created_at ใหม่สุดเท่านั้น
-    ห้ามเอาเคสเก่า (เช่น Approved เก่า) มาใส่ตารางรายละเอียด
+    Primary key = No (เลขจากไฟล์ระบบ / ชีตทีม)
+    ต่อ 1 No ใช้เฉพาะแถวระบบที่ created_at ใหม่สุด
     """
     if business_type and business_type not in ("All", "ทั้งหมด"):
         team_rows = [
@@ -337,10 +388,9 @@ def reconcile(
         ]
 
     raw_system_total = len(system_records)
-    # index ทุกแถว แล้วค่อยเลือก max(created_at) ตอนจับคู่
-    by_shop_id_all, by_name_all = build_system_candidate_index(system_records)
-    _, latest_by_name = build_system_latest_maps(system_records)
-    deduped_count = raw_system_total - len(latest_by_name)
+    by_shop_id_all, by_name_all, by_no_all = build_system_candidate_index(system_records)
+    _, latest_by_name, latest_by_no = build_system_latest_maps(system_records)
+    deduped_count = raw_system_total - max(len(latest_by_no), len(latest_by_name))
 
     team_idx = build_team_index(team_rows)
 
@@ -349,23 +399,26 @@ def reconcile(
     only_team_need_docs: list[dict[str, Any]] = []
 
     used_team_keys: set[str] = set()
+    used_system_nos: set[str] = set()
     used_system_names: set[str] = set()
 
-    # ── ตารางรายละเอียด: ชีตทีม → ระบบที่ created_at ใหม่สุดเท่านั้น ──
+    # ── ตารางรายละเอียด: ชีตทีม → จับคู่ No ก่อน แล้วเอา created_at ล่าสุด ──
     for key, team_hits in team_idx.items():
         team = pick_team_row(team_hits)
-        rec, candidates = resolve_latest_system(
+        rec, candidates, match_by = resolve_latest_system(
             team.get("shop_name"),
             None,
+            team.get("no") or team.get("No"),
             by_shop_id_all,
             by_name_all,
+            by_no_all,
         )
         if not rec:
             if (team.get("status") or "") == TEAM_STATUS_NEED_DOCS:
                 docs = detect_docs(team.get("docs_requested"))
                 only_team_need_docs.append(
                     {
-                        "No": team.get("no") or "",
+                        "No": normalize_no(team.get("no") or team.get("No")),
                         "shop_name": team.get("shop_name"),
                         "business_type": team.get("business_type"),
                         "team_status": team.get("status"),
@@ -382,16 +435,47 @@ def reconcile(
             continue
 
         used_team_keys.add(key)
+        no_used = normalize_no(rec.get("row_no") or team.get("no"))
+        if no_used:
+            used_system_nos.add(no_used)
         used_system_names.add(normalize_shop_name(rec.get("shop_name")))
-        matched_rows.append(_build_match_row(team, rec, candidates))
+        row = _build_match_row(team, rec, candidates)
+        row["match_by"] = match_by
+        matched_rows.append(row)
 
-    # ระบบมี (สถานะล่าสุดตาม created_at) แต่ไม่เจอในชีตทีม
-    for name_key, rec in latest_by_name.items():
-        if name_key in used_team_keys or name_key in used_system_names:
+    # ระบบมี (ล่าสุดตาม No) แต่ไม่เจอในชีตทีม
+    for no_key, rec in latest_by_no.items():
+        if no_key in used_system_nos:
+            continue
+        name_key = normalize_shop_name(rec.get("shop_name"))
+        if name_key and name_key in used_system_names:
             continue
         only_system.append(
             {
-                "No": rec.get("row_no") or "",
+                "No": no_key,
+                "shop_name": rec.get("shop_name"),
+                "shop_id": rec.get("shop_id"),
+                "request_id": rec.get("request_id"),
+                "system_status": rec.get("status"),
+                "system_created_at": rec.get("created_at") or "",
+                "business_type": rec.get("business_type"),
+                "system_detail": rec.get("detail"),
+                "system_docs": sorted(detect_docs(rec.get("detail"))),
+            }
+        )
+    # system rows without No that only match by name and weren't used
+    for name_key, rec in latest_by_name.items():
+        no_key = normalize_no(rec.get("row_no"))
+        if no_key and no_key in used_system_nos:
+            continue
+        if name_key in used_system_names:
+            continue
+        # skip if already added via latest_by_no
+        if no_key and no_key in latest_by_no:
+            continue
+        only_system.append(
+            {
+                "No": no_key,
                 "shop_name": rec.get("shop_name"),
                 "shop_id": rec.get("shop_id"),
                 "request_id": rec.get("request_id"),
@@ -440,9 +524,10 @@ def reconcile(
         "only_team_need_docs": only_team_need_docs,
         "summary": {
             "team_total": len(team_rows),
-            "system_total": len(latest_by_name),
+            "system_total": len(latest_by_no) or len(latest_by_name),
             "system_raw_total": raw_system_total,
             "system_deduped": deduped_count,
+            "match_primary_key": "No",
             "matched": len(matched_rows),
             "only_system": len(only_system),
             "only_team_need_docs": len(only_team_need_docs),

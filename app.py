@@ -865,12 +865,17 @@ def page_dashboard() -> None:
             style_plotly(fig2)
             st.plotly_chart(fig2, use_container_width=True)
 
-    with st.expander("ดูรายการร้านค้า", expanded=False):
+    with st.expander("ดูรายการร้านค้า", expanded=True):
         records = get_records(selected, business_type=biz)
         df = pd.DataFrame(records)
         if not df.empty:
+            # เลข No จากไฟล์ระบบ (คอลัมน์ No)
+            if "row_no" not in df.columns:
+                df["row_no"] = ""
+            df["row_no"] = df["row_no"].fillna("").astype(str).replace({"None": "", "nan": ""})
             df = df.rename(
                 columns={
+                    "row_no": "เลข No",
                     "request_id": "Request ID",
                     "shop_id": "Shop ID",
                     "shop_name": "ชื่อร้าน",
@@ -881,27 +886,50 @@ def page_dashboard() -> None:
                     "deadline_at": "Deadline",
                 }
             )
+            # คอลัมน์แรก = เลข No แล้วตามด้วยชื่อร้าน
+            front = [c for c in ["เลข No", "ชื่อร้าน"] if c in df.columns]
+            rest = [c for c in df.columns if c not in front and c != "detail"]
+            df = df[front + rest]
+
+            # เรียงตามเลข No
+            if "เลข No" in df.columns:
+                no_num = pd.to_numeric(df["เลข No"], errors="coerce")
+                df = (
+                    df.assign(_nosort=no_num)
+                    .sort_values(by=["_nosort", "ชื่อร้าน"], na_position="last")
+                    .drop(columns=["_nosort"])
+                    .reset_index(drop=True)
+                )
+
             status_filter = st.multiselect(
                 "กรองสถานะ",
                 STATUS_ORDER,
                 default=STATUS_ORDER,
             )
             view = df[df["สถานะ"].isin(status_filter)] if status_filter else df
-            search = st.text_input("ค้นหาชื่อร้าน / ID")
+            search = st.text_input("ค้นหา เลข No / ชื่อร้าน / ID")
             if search:
                 q = search.lower()
-                view = view[
-                    view["ชื่อร้าน"].fillna("").str.lower().str.contains(q)
-                    | view["Request ID"].fillna("").str.lower().str.contains(q)
-                    | view["Shop ID"].fillna("").str.lower().str.contains(q)
-                ]
+                cols_search = [c for c in ["เลข No", "ชื่อร้าน", "Request ID", "Shop ID"] if c in view.columns]
+                mask = False
+                for c in cols_search:
+                    mask = mask | view[c].fillna("").astype(str).str.lower().str.contains(q, na=False)
+                view = view[mask]
             st.dataframe(
                 view.drop(columns=["detail"], errors="ignore"),
                 use_container_width=True,
                 hide_index=True,
                 height=420,
+                column_config={
+                    "เลข No": st.column_config.TextColumn(
+                        "เลข No",
+                        help="คอลัมน์ No จากไฟล์ CSV ที่อัปโหลด",
+                        width="small",
+                    ),
+                    "ชื่อร้าน": st.column_config.TextColumn("ชื่อร้าน", width="medium"),
+                },
             )
-            st.caption(f"แสดง {len(view):,} / {len(df):,} รายการ")
+            st.caption(f"แสดง {len(view):,} / {len(df):,} รายการ · คอลัมน์แรก = เลข No จากไฟล์ระบบ")
 
 
 def _show_delta_metrics(prev_sum: dict, cur_sum: dict, prev_total: int, cur_total: int) -> None:
@@ -1375,13 +1403,13 @@ def page_team_compare() -> None:
         f"Business Type      : {biz_note}",
         f"ชีตทีมทั้งหมด       : {summary['team_total']:,}",
         f"รายการในระบบ (ดิบ) : {summary.get('system_raw_total', summary['system_total']):,}",
-        f"ใช้เทียบ (ล่าสุด/ร้าน): {summary['system_total']:,}"
+        f"ใช้เทียบ (ล่าสุด/No): {summary['system_total']:,}"
         + (
             f"  (ตัดเคสเก่า {summary.get('system_deduped', 0):,})"
             if summary.get("system_deduped")
             else ""
         ),
-        "หมายเหตุ: ต่อ 1 ร้าน ใช้เฉพาะคำขอที่ created_at ล่าสุด",
+        "หมายเหตุ: จับคู่ด้วยเลข No เป็นหลัก · ต่อ 1 No ใช้ created_at ล่าสุด",
         "─" * 48,
         f"จับคู่ชื่อร้านได้              {summary['matched']:>8,}",
         f"สถานะไม่ตรงกัน               {summary['mismatch_count']:>8,}",
@@ -1568,8 +1596,8 @@ def page_team_compare() -> None:
     # detail tabs
     st.subheader("4) รายละเอียด")
     st.caption(
-        "ทุกแถวในตารางใช้ **สถานะระบบจากคำขอที่ created_at ใหม่สุดต่อร้านเท่านั้น** "
-        "— ไม่เอาเคสเก่า (เช่น Approved เก่า) มาเทียบ"
+        "จับคู่ด้วย **เลข No เป็นหลัก** (ชื่อร้านเปลี่ยนยังเทียบได้) · "
+        "สถานะระบบใช้คำขอที่ **created_at ใหม่สุด** ต่อ No เท่านั้น"
     )
     t1, t2, t3, t4, t5 = st.tabs(
         [
@@ -1600,8 +1628,10 @@ def page_team_compare() -> None:
             mapping = [
                 ("business_type", "Business Type"),
                 ("team_status", "สถานะทีม"),
+                ("system_shop_name", "ชื่อร้านในระบบ"),
                 ("system_status", "สถานะระบบ (ล่าสุด)"),
                 ("system_created_at", "created_at ล่าสุด"),
+                ("match_by", "จับคู่ด้วย"),
                 ("system_request_count", "จำนวนคำขอในระบบ"),
                 ("system_older_skipped", "เคสเก่าที่ตัดทิ้ง"),
                 ("reason", "เหตุผล"),
@@ -1685,10 +1715,12 @@ def page_team_compare() -> None:
             [
                 "No",
                 "shop_name",
+                "system_shop_name",
                 "business_type",
                 "team_status",
                 "system_status",
                 "system_created_at",
+                "match_by",
                 "system_request_count",
                 "system_older_skipped",
                 "reason",
@@ -1711,10 +1743,12 @@ def page_team_compare() -> None:
             [
                 "No",
                 "shop_name",
+                "system_shop_name",
                 "business_type",
                 "team_status",
                 "system_status",
                 "system_created_at",
+                "match_by",
                 "system_request_count",
                 "system_older_skipped",
                 "missing_docs",
