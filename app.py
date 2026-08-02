@@ -414,6 +414,7 @@ section[data-testid="stSidebar"] label[data-testid="stWidgetLabel"] {
 MENU = [
     ("ภาพรวม", "📊", "dashboard"),
     ("อัปโหลด", "⬆️", "upload"),
+    ("ดูข้อมูล Sheet", "📋", "sheet"),
     ("เปรียบเทียบ", "⚖️", "compare"),
     ("เทียบข้อมูลกับระบบ manual", "🔍", "team"),
     ("แนวโน้ม", "📈", "trends"),
@@ -1907,6 +1908,215 @@ def page_team_compare() -> None:
         )
 
 
+def page_sheet_browse() -> None:
+    """เมนูใหม่: ดึง Google Sheet มาดูอย่างเดียว (ไม่เทียบระบบ)"""
+    page_hero(
+        "📋",
+        "ดูข้อมูล Sheet",
+        "ดึง Individual + Corporation จาก Google Sheet มาดูว่าร้านไหนสถานะอะไร · Primary key = No",
+    )
+
+    st.markdown(
+        f"ชีตเริ่มต้น: [{DEFAULT_SHEET_ID[:12]}…]({DEFAULT_SHEET_URL})"
+    )
+
+    cached = load_team_cache()
+    url = st.text_input("ลิงก์ Google Sheet", value=DEFAULT_SHEET_URL, key="sheet_browse_url")
+    st.caption("ดึงแท็บ **Individual** + **Corporation** · ต้องแชร์ Anyone with the link (Viewer)")
+
+    col_btn1, col_btn2, _ = st.columns([1, 1, 2])
+    with col_btn1:
+        pull = st.button("ดึงข้อมูลจาก Sheet", type="primary", key="btn_sheet_browse_pull", use_container_width=True)
+    with col_btn2:
+        use_cache = st.button("ใช้ cache ล่าสุด", key="btn_sheet_browse_cache", use_container_width=True)
+
+    rows: list = []
+    meta: dict = {}
+
+    if pull:
+        with st.spinner("กำลังดึง Individual + Corporation ..."):
+            try:
+                rows, meta = load_team_from_google(url)
+                save_team_cache(rows, meta)
+                st.session_state["sheet_browse_rows"] = rows
+                st.session_state["sheet_browse_meta"] = meta
+                # sync กับเมนูเทียบ manual ด้วย
+                st.session_state["team_rows"] = rows
+                st.session_state["team_meta"] = meta
+                st.success(f"ดึงสำเร็จ **{meta['total']:,}** แถว · {meta.get('per_sheet')}")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"ดึงชีตไม่สำเร็จ: {e}")
+                st.info("แชร์ชีตเป็น Anyone with the link หรือ Export CSV แล้วอัปโหลดในเมนูเทียบ manual")
+                return
+    elif use_cache:
+        if not cached:
+            st.warning("ยังไม่มี cache — กดดึงจาก Sheet ก่อน")
+            return
+        rows, meta = cached
+        st.session_state["sheet_browse_rows"] = rows
+        st.session_state["sheet_browse_meta"] = meta
+        st.info(f"ใช้ cache {meta.get('total', 0):,} แถว · โหลดเมื่อ {meta.get('loaded_at', '—')}")
+    elif "sheet_browse_rows" in st.session_state:
+        rows = st.session_state["sheet_browse_rows"]
+        meta = st.session_state.get("sheet_browse_meta") or {}
+    elif cached:
+        rows, meta = cached
+        st.caption(f"แสดง cache ล่าสุด · {meta.get('total', 0):,} แถว · {meta.get('loaded_at', '—')}")
+
+    if not rows:
+        st.info("กด **ดึงข้อมูลจาก Sheet** เพื่อดูรายการร้านค้า")
+        return
+
+    df = pd.DataFrame(rows)
+    # normalize columns for display
+    df = df.rename(
+        columns={
+            "no": "เลข No",
+            "shop_name": "ชื่อร้าน",
+            "status": "Status",
+            "business_type": "Business Type",
+            "docs_requested": "เอกสารที่ขอ",
+            "remark": "Remark",
+            "pic": "PIC",
+            "tel": "Tel",
+            "note": "Note",
+            "sheet": "ชีต",
+        }
+    )
+    if "เลข No" in df.columns:
+        df["เลข No"] = df["เลข No"].fillna("").astype(str)
+    if "Status" in df.columns:
+        df["Status"] = df["Status"].fillna("").replace("", "(ว่าง)")
+
+    # summary metrics
+    st.subheader("สรุป")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("ร้านทั้งหมด", f"{len(df):,}")
+    if "Business Type" in df.columns:
+        m2.metric("Individual", f"{(df['Business Type'] == 'Individual').sum():,}")
+        m3.metric("Corporate", f"{(df['Business Type'] == 'Corporate').sum():,}")
+    with_no = (df["เลข No"].astype(str).str.strip() != "").sum() if "เลข No" in df.columns else 0
+    m4.metric("มีเลข No", f"{with_no:,}")
+
+    # status breakdown
+    st.markdown("**จำนวนตาม Status**")
+    if "Status" in df.columns:
+        sc = (
+            df["Status"]
+            .value_counts()
+            .rename_axis("Status")
+            .reset_index(name="จำนวน")
+        )
+        c1, c2 = st.columns([1, 1])
+        with c1:
+            st.dataframe(sc, use_container_width=True, hide_index=True)
+            if "Business Type" in df.columns:
+                cross = (
+                    df.groupby(["Business Type", "Status"])
+                    .size()
+                    .reset_index(name="จำนวน")
+                )
+                st.markdown("**Status × ประเภท**")
+                st.dataframe(cross, use_container_width=True, hide_index=True)
+        with c2:
+            fig = px.bar(
+                sc,
+                x="Status",
+                y="จำนวน",
+                text="จำนวน",
+                color_discrete_sequence=["#C8102E"],
+                title="Status จาก Google Sheet",
+            )
+            fig.update_traces(textposition="outside")
+            fig.update_layout(height=360, xaxis_title="", yaxis_title="จำนวน")
+            style_plotly(fig)
+            st.plotly_chart(fig, use_container_width=True)
+
+    # filters
+    st.subheader("รายการร้านค้า")
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        biz_opts = ["ทั้งหมด"]
+        if "Business Type" in df.columns:
+            biz_opts += sorted(df["Business Type"].dropna().unique().tolist())
+        biz_sel = st.selectbox("Business Type", biz_opts, key="sheet_biz")
+    with f2:
+        st_opts = ["ทั้งหมด"]
+        if "Status" in df.columns:
+            st_opts += sorted(df["Status"].dropna().unique().tolist())
+        st_sel = st.selectbox("Status", st_opts, key="sheet_status")
+    with f3:
+        pic_opts = ["ทั้งหมด"]
+        if "PIC" in df.columns:
+            pics = sorted({str(p).strip() for p in df["PIC"].fillna("") if str(p).strip()})
+            pic_opts += pics
+        pic_sel = st.selectbox("PIC", pic_opts, key="sheet_pic")
+
+    search = st.text_input("ค้นหา เลข No / ชื่อร้าน / Tel", key="sheet_search")
+
+    view = df.copy()
+    if biz_sel != "ทั้งหมด" and "Business Type" in view.columns:
+        view = view[view["Business Type"] == biz_sel]
+    if st_sel != "ทั้งหมด" and "Status" in view.columns:
+        view = view[view["Status"] == st_sel]
+    if pic_sel != "ทั้งหมด" and "PIC" in view.columns:
+        view = view[view["PIC"].fillna("").astype(str).str.strip() == pic_sel]
+    if search:
+        q = search.lower()
+        cols = [c for c in ["เลข No", "ชื่อร้าน", "Tel", "PIC", "Status"] if c in view.columns]
+        mask = False
+        for c in cols:
+            mask = mask | view[c].fillna("").astype(str).str.lower().str.contains(q, na=False)
+        view = view[mask]
+
+    # sort by No
+    if "เลข No" in view.columns:
+        no_num = pd.to_numeric(view["เลข No"], errors="coerce")
+        view = (
+            view.assign(_n=no_num)
+            .sort_values(by=["_n", "ชื่อร้าน"] if "ชื่อร้าน" in view.columns else ["_n"], na_position="last")
+            .drop(columns=["_n"])
+            .reset_index(drop=True)
+        )
+
+    show_cols = [
+        c
+        for c in [
+            "เลข No",
+            "ชื่อร้าน",
+            "Status",
+            "Business Type",
+            "เอกสารที่ขอ",
+            "Remark",
+            "PIC",
+            "Tel",
+            "ชีต",
+        ]
+        if c in view.columns
+    ]
+
+    st.dataframe(
+        view[show_cols],
+        use_container_width=True,
+        hide_index=True,
+        height=480,
+        column_config={
+            "เลข No": st.column_config.TextColumn("เลข No", width="small"),
+            "ชื่อร้าน": st.column_config.TextColumn("ชื่อร้าน", width="medium"),
+            "Status": st.column_config.TextColumn("Status", width="medium"),
+        },
+    )
+    st.caption(f"แสดง {len(view):,} / {len(df):,} รายการ")
+
+    st.download_button(
+        "ดาวน์โหลด CSV (ตามตัวกรอง)",
+        view[show_cols].to_csv(index=False).encode("utf-8-sig"),
+        file_name="sheet_shops.csv",
+        mime="text/csv",
+        key="dl_sheet_browse",
+    )
+
+
 def page_history() -> None:
     page_hero("🗂️", "ประวัติ Snapshot", "จัดการและย้อนดูไฟล์ที่อัปโหลดไว้")
     snaps = list_snapshots()
@@ -2005,6 +2215,8 @@ def main() -> None:
         page_dashboard()
     elif page == "upload":
         page_upload()
+    elif page == "sheet":
+        page_sheet_browse()
     elif page == "compare":
         page_compare()
     elif page == "team":
