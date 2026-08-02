@@ -33,6 +33,7 @@ from parser import extract_date_from_filename, parse_csv
 from reconcile import reconcile
 from team_sheet import (
     DEFAULT_SHEET_ID,
+    DEFAULT_SHEET_URL,
     load_team_cache,
     load_team_from_google,
     load_team_from_upload,
@@ -1285,16 +1286,18 @@ def page_team_compare() -> None:
         return
 
     # ── load team sheet ──
-    st.subheader("1) โหลดชีตทีม")
-    default_url = (
-        f"https://docs.google.com/spreadsheets/d/{DEFAULT_SHEET_ID}/edit"
+    st.subheader("1) โหลดชีตทีม (Google Sheet)")
+    st.caption(
+        "ดึงแท็บ **Individual** + **Corporation** · ใช้คอลัมน์ **Status** มาเทียบ · "
+        "Primary key = **No**"
     )
     cached = load_team_cache()
     if cached:
         st.caption(
             f"มี cache: **{cached[1].get('total', 0):,}** แถว · "
             f"โหลดเมื่อ {cached[1].get('loaded_at', '—')} · "
-            f"sheets {cached[1].get('per_sheet')}"
+            f"sheets {cached[1].get('per_sheet')} · "
+            f"sheet_id `{cached[1].get('sheet_id', '—')}`"
         )
 
     src = st.radio(
@@ -1308,23 +1311,25 @@ def page_team_compare() -> None:
     team_meta: dict = {}
 
     if src == "ดึงจาก Google Sheet":
-        url = st.text_input("ลิงก์ Google Sheet", value=default_url)
-        st.caption("จะดึงแท็บ **Individual** + **Corporation** อัตโนมัติ (ชีตต้องแชร์เป็น Anyone with link แบบดูได้)")
+        url = st.text_input("ลิงก์ Google Sheet", value=DEFAULT_SHEET_URL)
+        st.caption(
+            "ค่าเริ่มต้นเป็นชีตใหม่ของทีม · ชีตต้องแชร์ **Anyone with the link (Viewer)**"
+        )
         if st.button("ดึงข้อมูลจาก Google Sheet", type="primary", key="btn_pull_team"):
-            with st.spinner("กำลังดึง Individual + Corporation ..."):
+            with st.spinner("กำลังดึง Individual + Corporation (Status, No) ..."):
                 try:
                     team_rows, team_meta = load_team_from_google(url)
                     save_team_cache(team_rows, team_meta)
                     st.session_state["team_rows"] = team_rows
                     st.session_state["team_meta"] = team_meta
                     st.success(
-                        f"โหลดแล้ว {team_meta['total']:,} แถว · {team_meta.get('per_sheet')}"
+                        f"โหลดแล้ว **{team_meta['total']:,}** แถว · {team_meta.get('per_sheet')}"
                     )
                 except Exception as e:  # noqa: BLE001
                     st.error(f"ดึงชีตไม่สำเร็จ: {e}")
                     st.info(
-                        "ถ้าชีตเป็น private — Export CSV จากแท็บ Individual/Corporation "
-                        "แล้วใช้อัปโหลดแทน หรือแชร์ชีตเป็น Anyone with the link"
+                        "ถ้าชีตเป็น private — แชร์เป็น Anyone with the link "
+                        "หรือ Export CSV จาก Individual/Corporation แล้วอัปโหลดแทน"
                     )
         if "team_rows" in st.session_state:
             team_rows = st.session_state["team_rows"]
@@ -1368,8 +1373,81 @@ def page_team_compare() -> None:
             team_rows, team_meta = cached
 
     if not team_rows:
-        st.info("โหลดชีตทีมเพื่อเริ่มเทียบ")
+        st.info("โหลดชีตทีมเพื่อเริ่มเทียบ — กด **ดึงข้อมูลจาก Google Sheet**")
         return
+
+    # ── แสดงสรุป Status จากชีตทีม ──
+    st.subheader("สรุป Status จากชีตทีม (manual)")
+    tdf = pd.DataFrame(team_rows)
+    status_counts = (
+        tdf["status"]
+        .fillna("(ว่าง)")
+        .replace("", "(ว่าง)")
+        .value_counts()
+        .rename_axis("Status")
+        .reset_index(name="จำนวน")
+    )
+    c_s1, c_s2 = st.columns([1, 1])
+    with c_s1:
+        st.dataframe(status_counts, use_container_width=True, hide_index=True)
+        if "business_type" in tdf.columns:
+            by_biz = (
+                tdf.groupby(["business_type", tdf["status"].fillna("(ว่าง)").replace("", "(ว่าง)")])
+                .size()
+                .reset_index(name="จำนวน")
+                .rename(columns={"status": "Status", "business_type": "ประเภท"})
+            )
+            st.markdown("**แยก Individual / Corporate**")
+            st.dataframe(by_biz, use_container_width=True, hide_index=True)
+    with c_s2:
+        if not status_counts.empty:
+            fig_s = px.bar(
+                status_counts,
+                x="Status",
+                y="จำนวน",
+                text="จำนวน",
+                color_discrete_sequence=["#C8102E"],
+                title="จำนวนตาม Status (ชีตทีม)",
+            )
+            fig_s.update_traces(textposition="outside")
+            fig_s.update_layout(height=360, xaxis_title="", yaxis_title="จำนวน")
+            style_plotly(fig_s)
+            st.plotly_chart(fig_s, use_container_width=True)
+
+    with st.expander("ดูตัวอย่างข้อมูลจากชีตทีม (No · ชื่อร้าน · Status)", expanded=False):
+        preview = tdf.rename(
+            columns={
+                "no": "เลข No",
+                "shop_name": "ชื่อร้าน",
+                "status": "Status",
+                "business_type": "Business Type",
+                "docs_requested": "เอกสารที่ขอ",
+                "pic": "PIC",
+                "remark": "Remark",
+                "sheet": "ชีต",
+            }
+        )
+        show_cols = [
+            c
+            for c in [
+                "เลข No",
+                "ชื่อร้าน",
+                "Status",
+                "Business Type",
+                "เอกสารที่ขอ",
+                "PIC",
+                "Remark",
+                "ชีต",
+            ]
+            if c in preview.columns
+        ]
+        st.dataframe(
+            preview[show_cols].head(500),
+            use_container_width=True,
+            hide_index=True,
+            height=360,
+        )
+        st.caption(f"แสดง 500 แถวแรก จากทั้งหมด {len(preview):,} · จับคู่กับระบบด้วยเลข No")
 
     # ── pick system snapshot ──
     st.subheader("2) เลือก snapshot ระบบ")

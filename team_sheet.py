@@ -13,8 +13,12 @@ from typing import Any
 
 CACHE_PATH = Path(__file__).parent / "data" / "team_sheet_cache.json"
 
-DEFAULT_SHEET_ID = "1M92pb9h19aV87AD3kOtzgl0D7qEDSBn3Hz2VzjbXI-Y"
+# ชีตติดตามงานทีม (Individual + Corporation) — primary key = No
+DEFAULT_SHEET_ID = "1XOZ47fhQ5qnv_DNvq6wvCqkfCcdueWWHYmGa34Vye3Q"
 DEFAULT_SHEETS = ("Individual", "Corporation")
+DEFAULT_SHEET_URL = (
+    f"https://docs.google.com/spreadsheets/d/{DEFAULT_SHEET_ID}/edit"
+)
 
 # Team status labels
 TEAM_STATUS_NEED_DOCS = "ขอเอกสารเพิ่มเติม"
@@ -67,8 +71,6 @@ def parse_team_csv(
     for raw in reader:
         clean = {(k or "").strip(): (v if v is not None else "") for k, v in raw.items()}
         shop = _row_get(clean, "Shopname", "shopname", "Shop Name", "ชื่อร้าน")
-        if not shop:
-            continue
         status = _row_get(clean, "Status", "status", "สถานะ")
         docs = _row_get(clean, "เอกสารที่ขอ", "docs", "Documents")
         remark = _row_get(clean, "Remark", "remark", "หมายเหตุ")
@@ -76,10 +78,17 @@ def parse_team_csv(
         tel = _row_get(clean, "Tel", "tel", "Phone")
         no = _row_get(clean, "No", "NO", "no")
         note = _row_get(clean, "Note", "note")
+        # ต้องมีอย่างน้อย No หรือชื่อร้าน
+        if not shop and not no:
+            continue
+        # ทำความสะอาด No (เช่น 7.0 → 7)
+        no = str(no).strip()
+        if no.endswith(".0") and no[:-2].lstrip("-").isdigit():
+            no = no[:-2]
         rows.append(
             {
                 "no": no,
-                "shop_name": shop,
+                "shop_name": shop or f"(No {no})",
                 "status": status,
                 "docs_requested": docs,
                 "remark": remark,
