@@ -30,7 +30,13 @@ from db import (
     summary_status_counts,
 )
 from parser import extract_date_from_filename, parse_csv
-from reconcile import reconcile
+from reconcile import (
+    TEAM_STATUS_NEED_DOCS,
+    build_system_candidate_index,
+    normalize_no,
+    reconcile,
+    resolve_latest_system,
+)
 from team_sheet import (
     DEFAULT_SHEET_ID,
     DEFAULT_SHEET_URL,
@@ -415,6 +421,7 @@ MENU = [
     ("ภาพรวม", "📊", "dashboard"),
     ("อัปโหลด", "⬆️", "upload"),
     ("ดูข้อมูล Sheet", "📋", "sheet"),
+    ("ขอเอกสาร vs ระบบ", "📎", "need_docs"),
     ("เปรียบเทียบ", "⚖️", "compare"),
     ("เทียบข้อมูลกับระบบ manual", "🔍", "team"),
     ("แนวโน้ม", "📈", "trends"),
@@ -2117,6 +2124,284 @@ def page_sheet_browse() -> None:
     )
 
 
+def _load_sheet_rows_for_page() -> tuple[list, dict]:
+    """Get team/sheet rows from session or cache (shared with ดูข้อมูล Sheet)."""
+    if "sheet_browse_rows" in st.session_state and st.session_state["sheet_browse_rows"]:
+        return (
+            st.session_state["sheet_browse_rows"],
+            st.session_state.get("sheet_browse_meta") or {},
+        )
+    if "team_rows" in st.session_state and st.session_state["team_rows"]:
+        return st.session_state["team_rows"], st.session_state.get("team_meta") or {}
+    cached = load_team_cache()
+    if cached:
+        return cached[0], cached[1]
+    return [], {}
+
+
+def page_need_docs_vs_system() -> None:
+    """
+    เมนู: ร้านที่ชีต = ขอเอกสารเพิ่มเติม เทียบกับ snapshot ระบบ (primary key = No)
+    """
+    page_hero(
+        "📎",
+        "ขอเอกสาร vs ระบบ",
+        "เอาเฉพาะร้าน Status = ขอเอกสารเพิ่มเติม จาก Sheet มาเทียบกับไฟล์ที่อัปโหลด · จับคู่ด้วยเลข No",
+    )
+
+    # ── 1) Sheet data ──
+    st.subheader("1) ข้อมูลจาก Sheet")
+    sheet_rows, sheet_meta = _load_sheet_rows_for_page()
+
+    c1, c2, c3 = st.columns([1, 1, 2])
+    with c1:
+        if st.button("ดึง Sheet ใหม่", type="primary", key="btn_need_pull"):
+            with st.spinner("กำลังดึง Individual + Corporation ..."):
+                try:
+                    sheet_rows, sheet_meta = load_team_from_google(DEFAULT_SHEET_URL)
+                    save_team_cache(sheet_rows, sheet_meta)
+                    st.session_state["sheet_browse_rows"] = sheet_rows
+                    st.session_state["sheet_browse_meta"] = sheet_meta
+                    st.session_state["team_rows"] = sheet_rows
+                    st.session_state["team_meta"] = sheet_meta
+                    st.success(f"ดึงแล้ว {sheet_meta.get('total', 0):,} แถว")
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"ดึงไม่สำเร็จ: {e}")
+                    return
+    with c2:
+        if st.button("ใช้ cache Sheet", key="btn_need_cache"):
+            cached = load_team_cache()
+            if not cached:
+                st.warning("ยังไม่มี cache — ไปเมนูดูข้อมูล Sheet หรือกดดึง Sheet ใหม่")
+            else:
+                sheet_rows, sheet_meta = cached
+                st.session_state["sheet_browse_rows"] = sheet_rows
+                st.session_state["sheet_browse_meta"] = sheet_meta
+                st.info(f"cache {sheet_meta.get('total', 0):,} แถว")
+
+    sheet_rows, sheet_meta = _load_sheet_rows_for_page()
+    if not sheet_rows:
+        st.warning(
+            "ยังไม่มีข้อมูล Sheet — กด **ดึง Sheet ใหม่** หรือไปเมนู **ดูข้อมูล Sheet** ดึงก่อน"
+        )
+        return
+
+    need_rows = [
+        r
+        for r in sheet_rows
+        if (r.get("status") or "").strip() == TEAM_STATUS_NEED_DOCS
+    ]
+    st.caption(
+        f"Sheet ทั้งหมด **{len(sheet_rows):,}** แถว · "
+        f"Status = ขอเอกสารเพิ่มเติม **{len(need_rows):,}** ร้าน · "
+        f"โหลดเมื่อ {sheet_meta.get('loaded_at', '—')}"
+    )
+    if not need_rows:
+        st.info("ใน Sheet ไม่มีร้านที่ Status = ขอเอกสารเพิ่มเติม")
+        return
+
+    # ── 2) System snapshot ──
+    st.subheader("2) เลือกข้อมูลระบบที่อัปโหลด")
+    snaps = list_snapshots()
+    if not snaps:
+        st.warning("ยังไม่มี snapshot ระบบ — ไปเมนู **อัปโหลด** ก่อน")
+        return
+
+    dates = [s["snapshot_date"] for s in snaps]
+    d1, d2 = st.columns(2)
+    with d1:
+        selected = st.selectbox(
+            "วันที่ snapshot ระบบ",
+            dates,
+            format_func=fmt_date,
+            index=0,
+            key="need_sys_date",
+        )
+    with d2:
+        biz_label = business_type_selector("need_biz")
+    biz = biz_filter_value(biz_label)
+
+    if biz:
+        need_rows = [r for r in need_rows if (r.get("business_type") or "") == biz]
+
+    sys_records = get_records(selected, business_type=biz)
+    if not sys_records:
+        st.warning("snapshot นี้ไม่มีรายการ (หรือกรอง Business Type แล้วว่าง)")
+        return
+
+    # ── 3) Match by No ──
+    by_shop_id, by_name, by_no = build_system_candidate_index(sys_records)
+
+    found: list[dict] = []
+    not_found: list[dict] = []
+    no_no: list[dict] = []  # sheet rows without No
+
+    for team in need_rows:
+        no = normalize_no(team.get("no") or team.get("No"))
+        if not no:
+            no_no.append(
+                {
+                    "เลข No": "",
+                    "ชื่อร้าน (Sheet)": team.get("shop_name") or "",
+                    "Status Sheet": team.get("status") or "",
+                    "Business Type": team.get("business_type") or "",
+                    "PIC": team.get("pic") or "",
+                    "เอกสารที่ขอ": team.get("docs_requested") or "",
+                    "ชีต": team.get("sheet") or "",
+                    "หมายเหตุ": "ไม่มีเลข No ใน Sheet",
+                }
+            )
+            continue
+
+        rec, candidates, match_by = resolve_latest_system(
+            team.get("shop_name"),
+            None,
+            no,
+            by_shop_id,
+            by_name,
+            by_no,
+        )
+        if not rec or match_by != "No":
+            # บังคับ primary = No เท่านั้น (ไม่ fallback ชื่อ ถ้าระบุ No แล้วไม่เจอ)
+            if no not in by_no:
+                not_found.append(
+                    {
+                        "เลข No": no,
+                        "ชื่อร้าน (Sheet)": team.get("shop_name") or "",
+                        "Status Sheet": TEAM_STATUS_NEED_DOCS,
+                        "Business Type": team.get("business_type") or "",
+                        "PIC": team.get("pic") or "",
+                        "Tel": team.get("tel") or "",
+                        "เอกสารที่ขอ": team.get("docs_requested") or "",
+                        "Remark": team.get("remark") or "",
+                        "ชีต": team.get("sheet") or "",
+                    }
+                )
+                continue
+            # มีใน by_no แต่ resolve ไม่ได้ (ไม่ควรเกิด)
+            rec = max(by_no[no], key=lambda r: r.get("created_at") or "")
+            match_by = "No"
+            candidates = by_no[no]
+
+        found.append(
+            {
+                "เลข No": no,
+                "ชื่อร้าน (Sheet)": team.get("shop_name") or "",
+                "ชื่อร้าน (ระบบ)": rec.get("shop_name") or "",
+                "Status Sheet": TEAM_STATUS_NEED_DOCS,
+                "Status ระบบ": rec.get("status") or "",
+                "Business Type": rec.get("business_type")
+                or team.get("business_type")
+                or "",
+                "created_at ระบบ": rec.get("created_at") or "",
+                "จับคู่ด้วย": match_by,
+                "PIC": team.get("pic") or "",
+                "เอกสารที่ขอ (Sheet)": team.get("docs_requested") or "",
+                "Request ID": rec.get("request_id") or "",
+                "Shop ID": rec.get("shop_id") or "",
+            }
+        )
+
+    # ── 4) Summary ──
+    st.subheader("3) สรุปผลเทียบ")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("ขอเอกสารใน Sheet", f"{len(need_rows):,}")
+    m2.metric("เจอในระบบ (No ตรง)", f"{len(found):,}")
+    m3.metric("หาไม่เจอในระบบ", f"{len(not_found):,}")
+    m4.metric("Sheet ไม่มีเลข No", f"{len(no_no):,}")
+
+    if found:
+        st.markdown("**สถานะในระบบ ของร้านที่เจอ (ขอเอกสารใน Sheet)**")
+        status_df = (
+            pd.DataFrame(found)["Status ระบบ"]
+            .value_counts()
+            .rename_axis("Status ระบบ")
+            .reset_index(name="จำนวน")
+        )
+        g1, g2 = st.columns([1, 1])
+        with g1:
+            st.dataframe(status_df, use_container_width=True, hide_index=True)
+        with g2:
+            fig = px.bar(
+                status_df,
+                x="Status ระบบ",
+                y="จำนวน",
+                text="จำนวน",
+                color="Status ระบบ",
+                color_discrete_map=STATUS_COLORS,
+                title="Status ระบบ (จับคู่ด้วย No)",
+            )
+            fig.update_traces(textposition="outside")
+            fig.update_layout(height=340, showlegend=False, xaxis_title="", yaxis_title="จำนวน")
+            style_plotly(fig)
+            st.plotly_chart(fig, use_container_width=True)
+
+    # ── 5) Detail tables ──
+    st.subheader("4) รายละเอียด")
+    t_found, t_miss, t_nono = st.tabs(
+        [
+            f"✅ เจอในระบบ ({len(found):,})",
+            f"❌ หาไม่เจอ ({len(not_found):,})",
+            f"⚠️ Sheet ไม่มี No ({len(no_no):,})",
+        ]
+    )
+
+    def _table(data: list[dict], key: str) -> None:
+        if not data:
+            st.info("ไม่มีรายการ")
+            return
+        df = pd.DataFrame(data)
+        if "เลข No" in df.columns:
+            nn = pd.to_numeric(df["เลข No"], errors="coerce")
+            sort_cols = ["_n"] + (["ชื่อร้าน (Sheet)"] if "ชื่อร้าน (Sheet)" in df.columns else [])
+            df = (
+                df.assign(_n=nn)
+                .sort_values(by=sort_cols, na_position="last")
+                .drop(columns=["_n"])
+                .reset_index(drop=True)
+            )
+        q = st.text_input("ค้นหา No / ชื่อร้าน / PIC", key=f"need_q_{key}")
+        if q:
+            ql = q.lower()
+            mask = df.astype(str).apply(
+                lambda c: c.str.lower().str.contains(ql, na=False)
+            ).any(axis=1)
+            df = df[mask]
+        st.dataframe(df, use_container_width=True, hide_index=True, height=440)
+        st.caption(f"{len(df):,} รายการ")
+        st.download_button(
+            "ดาวน์โหลด CSV",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"need_docs_{key}.csv",
+            mime="text/csv",
+            key=f"dl_need_{key}",
+        )
+
+    with t_found:
+        st.caption("ร้านที่ Sheet = ขอเอกสารเพิ่มเติม และมีเลข No ตรงกับระบบ · แสดง Status ปัจจุบันในระบบ")
+        # filter by system status
+        if found:
+            sys_statuses = sorted({r["Status ระบบ"] for r in found if r.get("Status ระบบ")})
+            pick = st.multiselect(
+                "กรอง Status ระบบ",
+                sys_statuses,
+                default=sys_statuses,
+                key="need_sys_status_filter",
+            )
+            filtered = [r for r in found if r.get("Status ระบบ") in pick] if pick else found
+        else:
+            filtered = found
+        _table(filtered, "found")
+
+    with t_miss:
+        st.caption("มีใน Sheet (ขอเอกสารเพิ่มเติม) แต่ **ไม่มีเลข No นี้** ใน snapshot ระบบที่เลือก")
+        _table(not_found, "missing")
+
+    with t_nono:
+        st.caption("แถวใน Sheet ที่ Status = ขอเอกสารเพิ่มเติม แต่ไม่มีค่า No — เทียบด้วย No ไม่ได้")
+        _table(no_no, "no_no")
+
+
 def page_history() -> None:
     page_hero("🗂️", "ประวัติ Snapshot", "จัดการและย้อนดูไฟล์ที่อัปโหลดไว้")
     snaps = list_snapshots()
@@ -2217,6 +2502,8 @@ def main() -> None:
         page_upload()
     elif page == "sheet":
         page_sheet_browse()
+    elif page == "need_docs":
+        page_need_docs_vs_system()
     elif page == "compare":
         page_compare()
     elif page == "team":
